@@ -7,7 +7,17 @@ struct MetricSettings {
     double differenceStep; // 中心差分两侧的电压变化量
 };
 
-// 输出指标表、高漏压转移数据和 gm/Id 曲线数据。
-void saveMetrics(const DeviceMesh& mesh, const MOSFET& device,
-                 const DcResult& equilibrium, const DcResult& off, const DcResult& on,
-                 const std::vector<TransferPoint>& transfer, const MetricSettings& settings);
+struct SmallSignal {
+    double gm;
+    double ro;
+    double cgg;
+};
+
+SmallSignal solveSmallSignal(const DeviceMesh& mesh, const MOSFET& device, const DcResult& on,
+                             const MetricSettings& settings, bool parallel);
+
+// 从已求解的结果导出指标表和 gm/Id 曲线数据。
+void saveMetrics(const MOSFET& device, const DcResult& off, const DcResult& on,
+                 const std::vector<TransferPoint>& transfer,
+                 const std::vector<TransferPoint>& highTransfer,
+                 const MetricSettings& settings, const SmallSignal& signal);

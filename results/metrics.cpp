@@ -2,6 +2,7 @@
 
 #include <cmath>
 #include <fstream>
+#include <future>
 #include <iomanip>
 #include <limits>
 #include <stdexcept>
@@ -56,9 +57,8 @@ double logSlope(const std::vector<TransferPoint>& curve, std::size_t i) {
 
 } // namespace
 
-void saveMetrics(const DeviceMesh& mesh, const MOSFET& device,
-                 const DcResult& equilibrium, const DcResult& off, const DcResult& on,
-                 const std::vector<TransferPoint>& transfer, const MetricSettings& settings) {
+SmallSignal solveSmallSignal(const DeviceMesh& mesh, const MOSFET& device, const DcResult& on,
+                             const MetricSettings& settings, bool parallel) {
     const double lowVds = device.Vds_transfer;
     const double highVds = settings.highVds;
     const double delta = settings.differenceStep;
@@ -67,8 +67,35 @@ void saveMetrics(const DeviceMesh& mesh, const MOSFET& device,
         throw std::invalid_argument("Metrics need 0 < low Vds < high Vds and a positive difference step.");
     }
 
-    const auto highTransfer = saveTransferSweep(mesh, device, equilibrium, highVds,
-                                                 "output/transfer_high_vds.csv");
+    const double gate = on.vgs;
+    const auto bias = solveDc(mesh, device, gate, highVds, &on);
+    const auto policy = parallel ? std::launch::async : std::launch::deferred;
+    const auto solve = [&](double vgs, double vds) {
+        return solveDc(mesh, device, vgs, vds, &bias);
+    };
+    // 四个差分点都以同一个工作点作为初值，可以分别计算。
+    auto gateMinusTask = std::async(policy, solve, gate - delta, highVds);
+    auto gatePlusTask = std::async(policy, solve, gate + delta, highVds);
+    auto drainMinusTask = std::async(policy, solve, gate, highVds - delta);
+    auto drainPlusTask = std::async(policy, solve, gate, highVds + delta);
+    const auto gateMinus = gateMinusTask.get();
+    const auto gatePlus = gatePlusTask.get();
+    const auto drainMinus = drainMinusTask.get();
+    const auto drainPlus = drainPlusTask.get();
+    const double gm = (gatePlus.drainCurrentA - gateMinus.drainCurrentA) / (2 * delta);
+    const double gds = (drainPlus.drainCurrentA - drainMinus.drainCurrentA) / (2 * delta);
+    const double ro = gds > 0 ? 1 / gds : missing;
+    const double cgg = (gatePlus.gateChargeC - gateMinus.gateChargeC) / (2 * delta);
+    return {gm, ro, cgg};
+}
+
+void saveMetrics(const MOSFET& device, const DcResult& off, const DcResult& on,
+                 const std::vector<TransferPoint>& transfer,
+                 const std::vector<TransferPoint>& highTransfer,
+                 const MetricSettings& settings, const SmallSignal& signal) {
+    const double lowVds = device.Vds_transfer;
+    const double highVds = settings.highVds;
+    const double delta = settings.differenceStep;
     const double criterion = 1e-7 * device.W / device.Lg;
     const double vthLow = gateAtCurrent(transfer, criterion);
     const double vthHigh = gateAtCurrent(highTransfer, criterion);
@@ -78,15 +105,6 @@ void saveMetrics(const DeviceMesh& mesh, const MOSFET& device,
     const double dibl = (vthLow - vthHigh) * 1000 / (highVds - lowVds);
 
     const double gate = on.vgs;
-    const auto bias = solveDc(mesh, device, gate, highVds, &on);
-    const auto gateMinus = solveDc(mesh, device, gate - delta, highVds, &bias);
-    const auto gatePlus = solveDc(mesh, device, gate + delta, highVds, &bias);
-    const auto drainMinus = solveDc(mesh, device, gate, highVds - delta, &bias);
-    const auto drainPlus = solveDc(mesh, device, gate, highVds + delta, &bias);
-    const double gm = (gatePlus.drainCurrentA - gateMinus.drainCurrentA) / (2 * delta);
-    const double gds = (drainPlus.drainCurrentA - drainMinus.drainCurrentA) / (2 * delta);
-    const double ro = gds > 0 ? 1 / gds : missing;
-    const double cgg = (gatePlus.gateChargeC - gateMinus.gateChargeC) / (2 * delta);
     const double ratio = off.drainCurrentA > 0 ? on.drainCurrentA / off.drainCurrentA : missing;
 
     std::ofstream csv("output/metrics.csv");
@@ -97,12 +115,12 @@ void saveMetrics(const DeviceMesh& mesh, const MOSFET& device,
     writeMetric(csv, "Ion", on.drainCurrentA, "A", on.vgs, on.vds, missing, "Configured on bias");
     writeMetric(csv, "Ioff", off.drainCurrentA, "A", off.vgs, off.vds, missing, "Configured off bias");
     writeMetric(csv, "Ion_over_Ioff", ratio, "1", missing, on.vds, off.vds, "Ion and Ioff rows define biases");
-    writeMetric(csv, "gm", gm, "S", gate, highVds, missing, "Centered gate-bias difference");
-    writeMetric(csv, "ro", ro, "ohm", gate, highVds, missing, "Inverse centered drain-current slope");
-    writeMetric(csv, "gm_ro", gm * ro, "V/V", gate, highVds, missing, "gm and ro at the same bias");
+    writeMetric(csv, "gm", signal.gm, "S", gate, highVds, missing, "Centered gate-bias difference");
+    writeMetric(csv, "ro", signal.ro, "ohm", gate, highVds, missing, "Inverse centered drain-current slope");
+    writeMetric(csv, "gm_ro", signal.gm * signal.ro, "V/V", gate, highVds, missing, "gm and ro at the same bias");
     writeMetric(csv, "SS", ss, "mV/dec", missing, lowVds, missing, "Two decades from 0.001 to 0.1 times threshold current");
     writeMetric(csv, "DIBL", dibl, "mV/V", missing, lowVds, highVds, "Low Vds Vth minus high Vds Vth");
-    writeMetric(csv, "Cgg", cgg, "F", gate, highVds, missing, "Quasi-static centered derivative of gate charge");
+    writeMetric(csv, "Cgg", signal.cgg, "F", gate, highVds, missing, "Quasi-static centered derivative of gate charge");
     writeMetric(csv, "threshold_current", criterion, "A", missing, missing, missing, "100nA times W/L");
     writeMetric(csv, "difference_step", delta, "V", missing, missing, missing, "Half-step for centered differences");
     csv.close();

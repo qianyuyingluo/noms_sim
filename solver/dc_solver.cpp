@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <limits>
 #include <stdexcept>
@@ -296,14 +297,29 @@ BandMatrix makeJacobian(const Model& model, const std::vector<double>& values, d
     return matrix;
 }
 
-bool solvePoint(const Model& model, std::vector<double>& values, double vgs, double vds) {
+bool solvePoint(const Model& model, std::vector<double>& values, double vgs, double vds,
+                DcDiagnostics* diagnostics, std::chrono::steady_clock::time_point start) {
     constexpr double tolerance = 2e-14;
     constexpr double roundoffTolerance = 2e-13;
     auto error = residual(model, values, vgs, vds);
     for (int iteration = 0; iteration < 65; ++iteration) {
         const double norm = maxResidual(error);
+        if (diagnostics) {
+            diagnostics->residual = norm;
+            const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - start;
+            if (diagnostics->timeoutSeconds > 0 && elapsed.count() > diagnostics->timeoutSeconds) {
+                throw std::runtime_error("DC point exceeded its time limit.");
+            }
+        }
         if (norm < tolerance) {
             return true;
+        }
+        if (diagnostics) {
+            if (diagnostics->maxNewtonIterations > 0 &&
+                diagnostics->newtonIterations >= diagnostics->maxNewtonIterations) {
+                throw std::runtime_error("DC point exceeded its Newton iteration budget.");
+            }
+            ++diagnostics->newtonIterations;
         }
         auto correction = error;
         for (double& value : correction) {
@@ -332,7 +348,11 @@ bool solvePoint(const Model& model, std::vector<double>& values, double vgs, dou
             return norm < roundoffTolerance;
         }
     }
-    return maxResidual(error) < roundoffTolerance;
+    const double norm = maxResidual(error);
+    if (diagnostics) {
+        diagnostics->residual = norm;
+    }
+    return norm < roundoffTolerance;
 }
 
 DcResult readResults(const Model& model, const MOSFET& device, std::vector<double> values,
@@ -395,7 +415,12 @@ DcResult readResults(const Model& model, const MOSFET& device, std::vector<doubl
 } // namespace
 
 DcResult solveDc(const DeviceMesh& mesh, const MOSFET& device, double vgs, double vds,
-                 const DcResult* previous) {
+                 const DcResult* previous, DcDiagnostics* diagnostics) {
+    const auto start = std::chrono::steady_clock::now();
+    if (diagnostics) {
+        diagnostics->newtonIterations = 0;
+        diagnostics->residual = std::numeric_limits<double>::quiet_NaN();
+    }
     if (!std::isfinite(vgs) || !std::isfinite(vds)) {
         throw std::invalid_argument("Gate and drain voltages must be finite.");
     }
@@ -412,7 +437,7 @@ DcResult solveDc(const DeviceMesh& mesh, const MOSFET& device, double vgs, doubl
                 values[3 * k] = std::asinh(model.cells[k].doping / (2 * model.ni));
             }
         }
-        if (!solvePoint(model, values, 0, 0)) {
+        if (!solvePoint(model, values, 0, 0, diagnostics, start)) {
             throw std::runtime_error("Could not solve NMOS equilibrium.");
         }
     }
@@ -427,7 +452,7 @@ DcResult solveDc(const DeviceMesh& mesh, const MOSFET& device, double vgs, doubl
             const double next = std::min(1.0, fraction + step);
             auto trial = values;
             if (solvePoint(model, trial, fromGate + next * (vgs - fromGate),
-                           fromDrain + next * (vds - fromDrain))) {
+                           fromDrain + next * (vds - fromDrain), diagnostics, start)) {
                 values = std::move(trial);
                 fraction = next;
                 step = std::min(maxStep, 2 * step);
@@ -440,6 +465,9 @@ DcResult solveDc(const DeviceMesh& mesh, const MOSFET& device, double vgs, doubl
                 }
             }
         }
+    }
+    if (diagnostics) {
+        diagnostics->residual = maxResidual(residual(model, values, vgs, vds));
     }
     return readResults(model, device, std::move(values), vgs, vds);
 }

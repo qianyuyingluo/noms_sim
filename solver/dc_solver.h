@@ -2,6 +2,15 @@
 
 #include "../device/device.h"
 
+#include <limits>
+
+struct DcDiagnostics {
+    int newtonIterations = 0;
+    int maxNewtonIterations = 0; // 0 表示不限制迭代次数
+    double residual = std::numeric_limits<double>::quiet_NaN();
+    double timeoutSeconds = 0.0; // 0 表示不设时限
+};
+
 struct DcResult {
     double vgs = 0.0;
     double vds = 0.0;
@@ -22,4 +31,4 @@ struct DcResult {
 };
 
 DcResult solveDc(const DeviceMesh& mesh, const MOSFET& device, double vgs, double vds,
-                 const DcResult* previous = nullptr);
+                 const DcResult* previous = nullptr, DcDiagnostics* diagnostics = nullptr);

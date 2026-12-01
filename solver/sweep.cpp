@@ -1,8 +1,12 @@
 #include "sweep.h"
 
+#include <algorithm>
 #include <cmath>
 #include <fstream>
+#include <functional>
+#include <future>
 #include <iomanip>
+#include <sstream>
 #include <stdexcept>
 
 namespace {
@@ -24,24 +28,45 @@ std::vector<double> voltageSteps(double start, double end, double step) {
     throw std::invalid_argument("Too many voltage points.");
 }
 
-void writePoint(std::ofstream& csv, const DcResult& point) {
+void writePoint(std::ostream& csv, const DcResult& point) {
     csv << point.vgs << ',' << point.vds << ',' << point.drainCurrentA << ','
         << point.sourceCurrentA << ',' << point.bodyCurrentA << '\n';
 }
 
+std::string outputCurve(const DeviceMesh& mesh, const MOSFET& device, const DcResult& equilibrium,
+                        double gate, const std::vector<double>& voltages) {
+    std::ostringstream rows;
+    rows << std::setprecision(16);
+    auto point = equilibrium;
+    for (double drain : voltages) {
+        point = solveDc(mesh, device, gate, drain, &point);
+        writePoint(rows, point);
+    }
+    return rows.str();
+}
+
 } // namespace
 
-void saveOutputSweep(const DeviceMesh& mesh, const MOSFET& device, const DcResult& equilibrium) {
-    std::ofstream csv("output/output_iv.csv");
-    csv << "Vgs_V,Vds_V,Id_A,Is_A,Ib_A\n" << std::setprecision(16);
+void saveOutputSweep(const DeviceMesh& mesh, const MOSFET& device, const DcResult& equilibrium,
+                     bool parallel) {
     const auto voltages = voltageSteps(device.VdsFrom, device.VdsTo, device.VdsStep);
-    for (double gate : device.Vgs_list) {
-        auto point = equilibrium;
-        for (double drain : voltages) {
-            point = solveDc(mesh, device, gate, drain, &point);
-            writePoint(csv, point);
+    const auto policy = parallel ? std::launch::async : std::launch::deferred;
+    const std::size_t workers = parallel ? 4 : 1;
+    std::ostringstream rows;
+    for (std::size_t first = 0; first < device.Vgs_list.size(); first += workers) {
+        std::vector<std::future<std::string>> curves;
+        const auto last = std::min(first + workers, device.Vgs_list.size());
+        for (std::size_t i = first; i < last; ++i) {
+            curves.push_back(std::async(policy, outputCurve, std::cref(mesh), std::cref(device),
+                                        std::cref(equilibrium), device.Vgs_list[i], std::cref(voltages)));
+        }
+        // 每条曲线单独计算，汇总时按原来的栅压顺序写入。
+        for (auto& curve : curves) {
+            rows << curve.get();
         }
     }
+    std::ofstream csv("output/output_iv.csv");
+    csv << "Vgs_V,Vds_V,Id_A,Is_A,Ib_A\n" << rows.str();
     csv.close();
     if (!csv) {
         throw std::runtime_error("Could not write output/output_iv.csv.");
